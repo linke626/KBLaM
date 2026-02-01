@@ -20,7 +20,7 @@ from kblam.kb_encoder import KBEncoder
 from kblam.models.kblam_config import KBLaMConfig
 from kblam.models.llama3_model import KblamLlamaForCausalLM
 from kblam.models.phi3_model import KBLaMPhi3ForCausalLM
-from kblam.utils.data_utils import aug_row, generate_multi_entity_qa
+from kblam.utils.data_utils import augment_row, generate_multi_entity_qa
 from kblam.utils.eval_utils import (
     instruction_prompts,
     instruction_prompts_multi_entities,
@@ -135,7 +135,7 @@ def perform_eval(
                 model,
                 Q,
                 kb=kb_embedding,
-                topk_size=topk_size,
+                # topk_size=topk_size,
                 kb_config=kb_config,
             ).split(Q)[1]
         elif eval_mode == "icl":
@@ -587,21 +587,29 @@ def eval_generate():
         precomputed_embed_keys_path=precomputed_embed_keys_path,
         precomputed_embed_values_path=precomputed_embed_values_path,
     )
-
-    gen_results, score_results = perform_eval(
-        model,
-        tokenizer,
-        kb_retriever,
-        encoder_model_spec,
-        kb_config,
-        eval_mode,
-        seed=seed,
-        kb_size=kb_size,
-        topk_size=args.topk_size,
-        multi_entites=args.multi_entites,
-    )
+    
+    
+    # ================= 修改开始 =================
+    # 强制关闭梯度计算，解决 RuntimeError: Inference tensors cannot be saved for backward
+    with torch.no_grad():
+        gen_results, score_results = perform_eval(
+            model,
+            tokenizer,
+            kb_retriever,        
+            encoder_model_spec,  
+            kb_config,
+            eval_mode,
+            seed=seed,
+            kb_size=kb_size,
+            topk_size=args.topk_size,
+            multi_entites=args.multi_entites,
+        )
+    # ================= 修改结束 =================
+    
     mem_cost = torch.cuda.max_memory_reserved("cuda")
     score_results["mem_cost"] = mem_cost
+    
+
 
     (Path(args.save_dir) / exp_config).mkdir(exist_ok=True, parents=True)
     write_to_json(score_results, Path(args.save_dir) / f"{exp_config}.json")
@@ -631,6 +639,8 @@ def _prepare_models(
                 model_path,
                 device_map="cuda",
                 torch_dtype="auto",
+                # === 核心修复：强制使用 bfloat16，彻底解决溢出 NaN ===
+                # torch_dtype=torch.bfloat16,
                 trust_remote_code=True,
             )
             model.load_query_head(query_head_path)
@@ -661,7 +671,7 @@ def _prepare_models(
     # config.update(kb_config.to_dict())
     # new_config = KBLaMConfig(**config)
     # model.config = new_config
-
+    
     encoder = KBEncoder(
         encoder_name=encoder_spec.upper(),
         projector_type="linear",
@@ -673,7 +683,28 @@ def _prepare_models(
         device=torch.device("cuda"),
     )
 
-    encoder.load_state_dict(torch.load(encoder_path))
+    # 原来的代码
+    # encoder.load_state_dict(torch.load(encoder_path))
+    
+    
+    # ================= 修改开始 =================
+    print(f"Loading encoder from {encoder_path}...")
+    state_dict = torch.load(encoder_path, map_location="cpu")
+    
+    # 创建一个新的字典，去掉 'module.' 前缀
+    new_state_dict = {}
+    for k, v in state_dict.items():
+        if k.startswith("module."):
+            new_state_dict[k[7:]] = v  # 去掉前7个字符(module.)
+        else:
+            new_state_dict[k] = v
+            
+    # strict=False 非常重要！因为你的 encoder 可能包含一些冻结参数
+    # 这些参数在 checkpoint 里可能没有保存，或者名字不匹配，我们要忽略它们
+    msg = encoder.load_state_dict(new_state_dict, strict=False)
+    print("Load status:", msg)
+    # ================= 修改结束 =================
+    
     return tokenizer, encoder, model, kb_config
 
 
@@ -711,7 +742,7 @@ def eval_accuracy(
     if not fancy_question:
         input_strs_gen = (dataset_subset[i]["Q"] for i in range(test_batch_size))
     else:
-        input_strs_gen = (aug_row(dataset_subset[i]) for i in range(test_batch_size))
+        input_strs_gen = (augment_row(dataset_subset[i]) for i in range(test_batch_size))
     input_strs = [format_func_map[llm_type](ex) for ex in input_strs_gen]
 
     tokenizer_output = tokenizer(input_strs, return_tensors="pt", padding=True).to(

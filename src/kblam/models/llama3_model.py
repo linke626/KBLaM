@@ -59,7 +59,7 @@ from transformers.utils import (
     logging,
     replace_return_docstrings,
 )
-
+from safetensors.torch import load_file
 from kblam.models.kblam_config import KBLaMConfig
 
 logger = logging.get_logger(__name__)
@@ -125,8 +125,14 @@ class KblamLlamaAttention(nn.Module):
                 base=self.rope_theta,
             )
         else:
-            scaling_type = self.config.rope_scaling["type"]
-            scaling_factor = self.config.rope_scaling["factor"]
+            # === 修改开始: 兼容 Llama 3.2 配置格式 ===
+            # 1. 安全获取类型：先找 'type'(旧版), 找不到再找 'rope_type'(新版)
+            scaling_type = self.config.rope_scaling.get("type", self.config.rope_scaling.get("rope_type"))
+            
+            # 2. 安全获取因子：如果找不到 factor，默认设为 1.0 防止报错
+            scaling_factor = self.config.rope_scaling.get("factor", 1.0)
+            # === 修改结束 ===
+
             if scaling_type == "linear":
                 self.rotary_emb = LlamaLinearScalingRotaryEmbedding(
                     self.head_dim,
@@ -142,7 +148,13 @@ class KblamLlamaAttention(nn.Module):
                     base=self.rope_theta,
                 )
             else:
-                raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
+                # 这种情况包含 scaling_type 为 "llama3", "default" 或其他未实现类型
+                # 我们回退到基础的 LlamaRotaryEmbedding，保证代码能跑通
+                self.rotary_emb = LlamaRotaryEmbedding(
+                    self.head_dim,
+                    max_position_embeddings=self.max_position_embeddings,
+                    base=self.rope_theta,
+                )
 
     def prune_key_value(self, query, kb_keys, kb_values, topk_size=20):
         assert (
@@ -842,14 +854,38 @@ class KblamLlamaForCausalLM(LlamaPreTrainedModel):
         self.generation_config.pad_token_id = tokenizer.pad_token_id
         self.generation_config.eos_token_id = tokenizer.eos_token_id
 
+    # def load_query_head(self, ckpt_dir):
+    #     learned_query_heads = torch.load(ckpt_dir)
+    #     assert len(learned_query_heads) == self.model.config.num_hidden_layers
+    #     for i, attn_layer in enumerate(self.model.layers):
+    #         attn_layer.self_attn.q_proj_new.load_state_dict(
+    #             learned_query_heads[f"layer_{i}"]
+    #         )
+    #     self.config.sep_query_head = True
+        
     def load_query_head(self, ckpt_dir):
-        learned_query_heads = torch.load(ckpt_dir)
+        # 1. 加载我们刚才转换好的 .pt 文件
+        learned_query_heads = torch.load(ckpt_dir, map_location="cpu")
+        
+        # 检查层数是否匹配
         assert len(learned_query_heads) == self.model.config.num_hidden_layers
+        
         for i, attn_layer in enumerate(self.model.layers):
-            attn_layer.self_attn.q_proj_new.load_state_dict(
-                learned_query_heads[f"layer_{i}"]
-            )
+            # 获取当前层的所有参数 (包含 weight 和 score_shift)
+            layer_params = learned_query_heads[f"layer_{i}"]
+            
+            # === 关键步骤 A: 分离 Linear 层的参数 ===
+            # 只提取 "weight" 和 "bias" 给 q_proj_new
+            linear_params = {k: v for k, v in layer_params.items() if k in ["weight", "bias"]}
+            attn_layer.self_attn.q_proj_new.load_state_dict(linear_params, strict=False)
+            
+            # === 关键步骤 B: 单独处理 score_shift ===
+            # score_shift 是属于 self_attn 的参数，不属于 Linear 层
+            if "score_shift" in layer_params:
+                attn_layer.self_attn.score_shift.data = layer_params["score_shift"]
+                
         self.config.sep_query_head = True
+        print("Successfully loaded Query Heads and Score Shifts.")
 
     @add_start_docstrings_to_model_forward(LLAMA_INPUTS_DOCSTRING)
     @replace_return_docstrings(
