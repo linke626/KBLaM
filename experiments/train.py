@@ -788,6 +788,7 @@ def main():
 
     pathlib.Path(model_save_dir).mkdir(parents=True, exist_ok=True)
 
+    #
     if Accelerator().is_main_process:
         wandb.init(
             # set the wandb project where this run will be logged
