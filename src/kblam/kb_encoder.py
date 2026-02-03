@@ -116,7 +116,8 @@ class KBEncoder(nn.Module, FeatureExtractionMixin):
             base_embedding = self.base_model_encode(S)
         elif base_emb is not None:
             base_embedding = torch.from_numpy(base_emb).to(self.device)
-        return self.key_layernorm(self.projector_k(base_embedding)).bfloat16()
+        # 修复后：
+        return self.key_layernorm(self.projector_k(base_embedding.clone())).bfloat16()
 
     def encode_val(self, S=None, base_emb=None):
         """
@@ -126,7 +127,8 @@ class KBEncoder(nn.Module, FeatureExtractionMixin):
             base_embedding = self.base_model_encode(S)
         elif base_emb is not None:
             base_embedding = torch.from_numpy(base_emb).to(self.device)
-        return self.projector_v(base_embedding).bfloat16()
+        return self.projector_v(base_embedding.clone()).bfloat16()
+        # return self.projector_v(base_embedding).bfloat16()
 
     def encode_key_value(self, key, value):
         key_embd = self.encode_key(S=key)

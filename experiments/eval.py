@@ -20,7 +20,7 @@ from kblam.kb_encoder import KBEncoder
 from kblam.models.kblam_config import KBLaMConfig
 from kblam.models.llama3_model import KblamLlamaForCausalLM
 from kblam.models.phi3_model import KBLaMPhi3ForCausalLM
-from kblam.utils.data_utils import aug_row, generate_multi_entity_qa
+from kblam.utils.data_utils import augment_row, generate_multi_entity_qa
 from kblam.utils.eval_utils import (
     instruction_prompts,
     instruction_prompts_multi_entities,
@@ -135,7 +135,7 @@ def perform_eval(
                 model,
                 Q,
                 kb=kb_embedding,
-                topk_size=topk_size,
+                # topk_size=topk_size,
                 kb_config=kb_config,
             ).split(Q)[1]
         elif eval_mode == "icl":
@@ -648,6 +648,20 @@ def _prepare_models(
             torch_dtype="auto",
             trust_remote_code=True,
         )
+        
+        # ================= [插入这段代码] =================
+        # 手动加载提取出来的 Query Head
+        if query_head_path:
+            print(f"Loading Separate Query Head from: {query_head_path}")
+            try:
+                head_state_dict = torch.load(query_head_path, map_location="cpu")
+                # strict=False 是关键，因为我们只加载 query head 这一小部分参数
+                missing, unexpected = model.load_state_dict(head_state_dict, strict=False)
+                print(f"Query Head Loaded Successfully!")
+            except Exception as e:
+                print(f"Error loading query head: {e}")
+        # =================================================
+        
     model.generation_config.pad_token_id = tokenizer.pad_token_id
     model.generation_config.eos_token_id = tokenizer.eos_token_id
     model.eval()
@@ -673,7 +687,7 @@ def _prepare_models(
         device=torch.device("cuda"),
     )
 
-    encoder.load_state_dict(torch.load(encoder_path))
+    encoder.load_state_dict(torch.load(encoder_path), strict=False)
     return tokenizer, encoder, model, kb_config
 
 
@@ -711,7 +725,7 @@ def eval_accuracy(
     if not fancy_question:
         input_strs_gen = (dataset_subset[i]["Q"] for i in range(test_batch_size))
     else:
-        input_strs_gen = (aug_row(dataset_subset[i]) for i in range(test_batch_size))
+        input_strs_gen = (augment_row(dataset_subset[i]) for i in range(test_batch_size))
     input_strs = [format_func_map[llm_type](ex) for ex in input_strs_gen]
 
     tokenizer_output = tokenizer(input_strs, return_tensors="pt", padding=True).to(
